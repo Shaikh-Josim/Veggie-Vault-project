@@ -66,9 +66,13 @@ class Command(BaseCommand):
 
 
     def print_logs(self, logs):
-        if self.quiet:
+        if self.count:
+            self.stdout.write(f'{len(logs)}')
+
+        elif self.quiet:
             for i in range(self.parsed_limit):
                 self.stdout.write(json.dumps(logs[i], indent=self.parsed_indent))
+
         else:
             for i in range(self.parsed_limit):
                 self.stdout.write(f'log {i+1}:')
@@ -79,6 +83,7 @@ class Command(BaseCommand):
         filters = options.get("filter", [])
         indent = options.get("indent")
         self.quiet = options.get("quiet")
+        self.count = options.get("count")
         limit = options.get("limit")
 
         try:
@@ -99,7 +104,7 @@ class Command(BaseCommand):
             self.stderr.write(self.style.ERROR("Log file is not registered."))
             return
 
-        if not self.quiet:
+        if not self.quiet and not self.count:
             self.stdout.write(f"Found log file: {self.log_file.path}")
         
 
@@ -140,6 +145,7 @@ class Command(BaseCommand):
         parser.add_argument("--indent", default=None, help="Pretty-print JSON output with the specified indentation.")
         parser.add_argument("--quiet", action="store_true", help="Suppress informational output.")
         parser.add_argument("--limit", default=None, help="Limit.")
+        parser.add_argument("--count", action="store_true", help="Count.")
         
 
 

@@ -586,3 +586,25 @@ class LogSearchCommandTest(TestCase):
         self.assertIn('{\n  "user_id": "user-101",',output)
 
         print("Quiet + Indent Output Test Passed Successfully!!")
+
+
+    # Run this test function with:
+    # python manage.py test base.tests.test_logsearch_command.LogSearchCommandTest.test_count_with_filter
+    def test_count_with_filter(self):
+        print("\n--------- COUNT WITH FILTER TEST ----------")
+
+        file_path = self.create_test_log_file()
+
+        log_file = LogFile.objects.create(path=file_path, file_modified_at=timezone.now())
+
+        LogReader().create_index_in_db(log_file.uid, indexing_attributes=["user_id"])
+
+        out = StringIO()
+        err = StringIO()
+
+        call_command("logsearch", file=file_path, filter=["user_id=user-101"], count=True, stdout=out, stderr=err)
+
+        self.assertEqual(out.getvalue(), "4\n")
+        self.assertEqual(err.getvalue(), "")
+
+        print("Count with filter Test Passed Successfully!!")
