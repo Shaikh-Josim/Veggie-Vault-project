@@ -67,15 +67,9 @@ class Command(BaseCommand):
 
     def print_logs(self, logs):
         if self.quiet:
-            """for i,log in enumerate(logs):
-                self.stdout.write(json.dumps(log, indent=self.parsed_indent))"""
             for i in range(self.parsed_limit):
-                self.stdout.write(json.dumps(logs[i-1], indent=self.parsed_indent))
+                self.stdout.write(json.dumps(logs[i], indent=self.parsed_indent))
         else:
-            #self.stdout.write(f"Found log file: {self.log_file.path}")
-            """for i,log in enumerate(logs):
-                self.stdout.write(f'log {i+1}:')
-                self.stdout.write(json.dumps(log, indent=self.parsed_indent), ending='\n--------\n')"""
             for i in range(self.parsed_limit):
                 self.stdout.write(f'log {i+1}:')
                 self.stdout.write(json.dumps(logs[i], indent=self.parsed_indent), ending='\n--------\n')
