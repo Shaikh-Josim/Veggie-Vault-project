@@ -1,3 +1,4 @@
+import json
 from typing import cast, Dict, Any
 
 from razorpay.errors import ( SignatureVerificationError, BadRequestError, ServerError, GatewayError)
@@ -6,6 +7,7 @@ from razorpay.errors import ( SignatureVerificationError, BadRequestError, Serve
 import sentry_sdk
 from rest_framework import permissions, generics, views, status
 from rest_framework.response import Response
+from rest_framework.exceptions import ParseError, ValidationError
 from django.core.exceptions import ObjectDoesNotExist
 from django.utils.decorators import method_decorator
 from django.db import transaction
@@ -13,7 +15,7 @@ from django.db import transaction
 from base import helpers
 from base.exceptions import *
 from .models import  Orders, Profile, Payment, Cart, OrderedItem, Product, Refund
-from .serializers import OrderedItemSerializer, OrderSerializer, PaymentSerializer, RazorOrderIdSerializer
+from .serializers import OrderedItemSerializer, OrderSerializer, PaymentSerializer, RazorpayPaymentIdSerializer, RazorOrderIdSerializer
 from app_products.serializers import CartSerializer
 from app_orders.services import OrderCreationService, RAZORPAY_TEST_API_KEY, razorpay_client
 from app_orders.tasks import expire_stale_orders_task
@@ -164,7 +166,6 @@ class CreateOrderView(generics.CreateAPIView):
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR
             )        
     
-
 class VerifyPaymentView(generics.CreateAPIView):
     """
     View to confirm Razorpay payment signatures and update order records.
@@ -194,11 +195,16 @@ class VerifyPaymentView(generics.CreateAPIView):
         try:
             # 1. validate the Razorpay Order ID from the request
             razor_order_id_serializer = RazorOrderIdSerializer(data={"razorpay_order_id": request.data.get("razorpay_order_id")})
-            logger.info(f"request-data {request.data}\n orderid: {request.data.get("razorpay_order_id")}")
+            logger.info("Received payment verification request for Razorpay order ID: %s", request.data.get("razorpay_order_id"))
             razor_order_id_serializer.is_valid(raise_exception=True)
             razor_order_id_serializer_data = helpers.validated_dict(razor_order_id_serializer)
             order_id = razor_order_id_serializer_data.get("razorpay_order_id")
-            server_razorpay_orderid =  Orders.objects.filter(razorpay_order_id = order_id).values_list("razorpay_order_id", flat=True).first()
+            order_obj = self.get_order_obj().filter(razorpay_order_id=order_id).first()
+
+            if order_obj is None:
+                return Response({"error": "Order not found"}, status=status.HTTP_400_BAD_REQUEST)
+
+            server_razorpay_orderid = order_obj.razorpay_order_id
 
             
             # 2. get and validate signature payload items from request
@@ -210,7 +216,6 @@ class VerifyPaymentView(generics.CreateAPIView):
             
             # 3. Security Check: Call Razorpay SDK utility to authenticate the digital signature
             logger.info("Verifying payload signature using Razorpay Client...")
-            print(server_razorpay_orderid, ' ', payment_id, ' ', signature)
             razorpay_client.utility.verify_payment_signature({
                 "razorpay_order_id": server_razorpay_orderid,
                 "razorpay_payment_id": payment_id,
@@ -221,17 +226,27 @@ class VerifyPaymentView(generics.CreateAPIView):
 
             # Look up if this payment item transaction row was created earlier
             with transaction.atomic():
-                # Fetch the matching order belonging specifically to this authenticated user
-                logger.info(f"Searching for order string matching token: {order_id}")
-                order_obj = cast(Orders, self.get_order_obj().select_for_update().get(razorpay_order_id=order_id))
+                # Lock this order so concurrent requests cannot process it simultaneously.
+                order_obj = self.get_order_obj().select_for_update().get(razorpay_order_id=order_id)
 
-                payment_obj = Payment.objects.filter(razorpay_payment_id=payment_id).first()
-                
-            # If the payment row already exists, update it instead of creating a duplicate
+                # Look for an existing record for this Razorpay payment.
+                payment_obj = Payment.objects.select_for_update().filter(razorpay_payment_id=payment_id).first()
+
                 if payment_obj:
-                    return Response({"msg": "order payment already done"}, status=status.HTTP_202_ACCEPTED)
+                    # A payment ID must never be reused for a different order.
+                    if payment_obj.order_id != order_obj.pk:
+                        return Response({"error": "Payment does not belong to this order"}, status=status.HTTP_400_BAD_REQUEST)
 
-                payment = payment_serializer.save(order=order_obj, razorpay_payment_id=payment_id, payment_status=Payment.Status.CREATED)
+                    # Only terminal payment states should be treated as already processed.
+                    if payment_obj.payment_status in (Payment.Status.CAPTURED, Payment.Status.FAILED, Payment.Status.REFUNDED):
+                        return Response({"message": "Payment already processed"}, status=status.HTTP_202_ACCEPTED)
+
+                    # Reuse the existing CREATED payment record.
+                    payment = payment_obj
+
+                else:
+                    # Create a payment record only when one doesn't already exist.
+                    payment = payment_serializer.save(order=order_obj, razorpay_payment_id=payment_id, payment_status=Payment.Status.CREATED)
                 
             # 4. Request the direct transaction state status explicitly from Razorpay servers
             logger.info(f"Fetching current payment status from remote server for: {payment_id}")
@@ -243,8 +258,10 @@ class VerifyPaymentView(generics.CreateAPIView):
             if current_status == "captured":
 
                 #if order is expired
-                if order_obj.order_status == 'expired':
-                    OrderCreationService.refund_expired_order_payment(razorpay_payment_id= payment_id)
+                if order_obj.order_status == "expired":
+                    OrderCreationService.refund_expired_order_payment(razorpay_payment_id=payment_id)
+
+                    return Response({"message": "Order expired. Refund processing initiated."}, status=status.HTTP_202_ACCEPTED)
 
                 #if order is not expired
                 elif order_obj.order_status == 'not_paid':
@@ -256,26 +273,12 @@ class VerifyPaymentView(generics.CreateAPIView):
             
             # 6. Handle Action: Failure Reversion Workflow
             elif current_status == "failed":
-                logger.warning(f"Payment failed on gateway side for payment ID: {payment_id}. Reverting inventory back to user cart.")
-                
-                # Wrap database rollback actions inside a safe atomic block
-                with transaction.atomic():
-                    OrderCreationService.process_order_payment(order=order_obj, payment=payment, payment_status="failed")
-                    
-                    # Convert ordered items back into cart items
-                    ordered_items = OrderedItem.objects.filter(order=order_obj)
-                    products_data = OrderCreationService.get_products_from_ordereditem(ordered_items)
+                logger.warning(
+                    f"Payment failed for payment ID: {payment_id}. Restoring inventory and cart.")
 
-                    #move ordered items back to cart
-                    cart_serializer = CartSerializer(data=products_data, many=True)
-                    cart_serializer.is_valid(raise_exception=True)
-                    cart_serializer.save()
-                    
-                    # Remove the failed ordered items row from db 
-                    ordered_items.delete()
-                    logger.info("Items restored back to the user's active cart. OrderedItem entries cleaned up.")
+                OrderCreationService.restore_failed_order(order=order_obj, payment=payment)
 
-                return Response({"message": "payment failed."}, status=status.HTTP_400_BAD_REQUEST)
+                return Response({"message": "Payment failed. Items restored to cart."}, status=status.HTTP_400_BAD_REQUEST)
             
             # Edge case if status returns something unexpected like 'authorized' or 'refunded'
             else:
@@ -314,116 +317,142 @@ class RazorpayWebhookAPIView(views.APIView):
         logger.debug(f"Found order instance: {order_obj.uid}")
         return order_obj
 
-    @method_decorator(helpers.require_idempotency_key(timeout=10))
     def post(self, request, *args, **kwargs) -> Response:
         """Processes incoming event payloads sent by Razorpay."""
+
+        # 1. Read the raw request body and webhook signature.
         body = request.body
-        data = cast(Dict[str, Any], request.data)
-        event = data.get('event')
-        
-        logger.info(f"Received Razorpay webhook event: {event}")
+        signature = request.headers.get("X-Razorpay-Signature")
 
+        if not signature:
+            logger.warning("Razorpay webhook received without a signature.")
+            return Response({"error": "Missing webhook signature"}, status=status.HTTP_400_BAD_REQUEST)
+
+        # 2. Decode the request body safely.
         try:
-            # 1. Parse the deep JSON structure safely from Razorpay's payload
-            order_entity = data['payload']['order']['entity']
-            rz_orderid = order_entity['id']
-            
-            payment_entity = data['payload'].get('payment', {}).get('entity', {})
-            rz_paymentid = payment_entity.get('id')
-            
-            logger.info(f"Extracted Razorpay Order ID: {rz_orderid} and Payment ID: {rz_paymentid}")
+            body_str = body.decode("utf-8")
+        except UnicodeDecodeError:
+            return Response({"error": "Invalid webhook payload encoding"}, status=status.HTTP_400_BAD_REQUEST)
 
-            # 2. Validate the extracted order ID
-            razor_order_id_serializer = RazorOrderIdSerializer(data={"razorpay_order_id": rz_orderid})
-            razor_order_id_serializer.is_valid(raise_exception=True)
-            razor_order_id_serializer_data = helpers.validated_dict(razor_order_id_serializer)
-            order_id = razor_order_id_serializer_data.get("razorpay_order_id")
+        # 3. Verify the signature before trusting the payload.
+        try:
+            razorpay_client.utility.verify_webhook_signature(body_str, signature, RAZORPAY_WEBHOOK_SECRET)
+        except SignatureVerificationError:
+            logger.warning("Razorpay webhook signature verification failed.")
+            return Response({"error": "Invalid webhook signature"}, status=status.HTTP_400_BAD_REQUEST)
 
-            # 3. Validate and record the payment details
-            payment_serializer = PaymentSerializer(data={'razorpay_payment_id': rz_paymentid})
-            payment_serializer.is_valid(raise_exception=True)
-            payment_serializer_data = helpers.validated_dict(payment_serializer)
-            payment_id = payment_serializer_data.get("razorpay_payment_id")
+        # 4. Parse and validate the JSON payload.
+        try:
+            data = json.loads(body_str)
+        except (json.JSONDecodeError, TypeError):
+            return Response({"error": "Invalid JSON payload"}, status=status.HTTP_400_BAD_REQUEST)
 
-            print('body: ', body)
-            res = razorpay_client.utility.verify_webhook_signature(
-                body.decode(),
-                request.headers["X-Razorpay-Signature"],
-                RAZORPAY_WEBHOOK_SECRET,
-            )
-            print(res)
-            
-            
+        if not isinstance(data, dict):
+            return Response({"error": "Invalid webhook payload structure"}, status=status.HTTP_400_BAD_REQUEST)
 
-            with transaction.atomic():
-                # Fetch the actual order model row
+        event = data.get("event")
+        logger.info("Received Razorpay webhook event: %s", event)
 
-                #order = self.get_order_obj(rz_order_id= str(order_id))
-                order = Orders.objects.select_for_update().get(razorpay_order_id= str(order_id))
-            
-                # Check if we already created a payment entry earlier for this ID
-                payment_obj = Payment.objects.filter(razorpay_payment_id=payment_id).first()
+        payload = data.get("payload")
 
-                if payment_obj:
-                    return Response({"msg": "order payment already done"}, status=status.HTTP_202_ACCEPTED)
-                    
-                # Save the payment record tracking row
+        if not isinstance(event, str) or not isinstance(payload, dict):
+            return Response({"error": "Invalid webhook payload structure"}, status=status.HTTP_400_BAD_REQUEST)
+
+        # 5. Acknowledge events this endpoint does not process.
+        if event not in ("order.paid", "payment.failed"):
+            logger.info("Acknowledging unhandled Razorpay event: %s", event)
+            return Response({"message": "Webhook event acknowledged"}, status=status.HTTP_200_OK)
+
+        # 6. Safely extract the order and payment entities.
+        order_data = payload.get("order")
+        payment_data = payload.get("payment")
+
+        if not isinstance(payment_data, dict):
+            return Response({"error": "Invalid payment payload structure"}, status=status.HTTP_400_BAD_REQUEST)
+
+        payment_entity = payment_data.get("entity")
+
+        if not isinstance(payment_entity, dict):
+            return Response({"error": "Invalid payment entity structure"}, status=status.HTTP_400_BAD_REQUEST)
+
+        order_id = None
+
+        if isinstance(order_data, dict):
+            order_entity = order_data.get("entity")
+
+            if isinstance(order_entity, dict):
+                order_id = order_entity.get("id")
+
+        # payment.failed events can provide the order ID through the payment entity.
+        if not order_id:
+            order_id = payment_entity.get("order_id")
+
+        payment_id = payment_entity.get("id")
+
+        if not order_id:
+            return Response({"error": "Missing Razorpay order ID"}, status=status.HTTP_400_BAD_REQUEST)
+
+        if not payment_id:
+            return Response({"error": "Missing Razorpay payment ID"}, status=status.HTTP_400_BAD_REQUEST)
+
+        # 7. Validate the Razorpay order ID before querying the database.
+        order_id_serializer = RazorOrderIdSerializer(data={"razorpay_order_id": order_id})
+        order_id_serializer.is_valid(raise_exception=True)
+        order_id = helpers.validated_dict(order_id_serializer).get("razorpay_order_id")
+
+        # 8. Validate the payment ID without triggering PaymentSerializer's uniqueness check.
+        payment_id_serializer = RazorpayPaymentIdSerializer(data={"razorpay_payment_id": payment_id})
+        payment_id_serializer.is_valid(raise_exception=True)
+        payment_id = helpers.validated_dict(payment_id_serializer).get("razorpay_payment_id")
+
+        # 9. Lock the order and check for an existing payment.
+        with transaction.atomic():
+            order = Orders.objects.select_for_update().get(razorpay_order_id=str(order_id))
+
+            payment_obj = Payment.objects.select_for_update().filter(razorpay_payment_id=payment_id).first()
+
+            if payment_obj:
+                # A payment ID must not be reused for another order.
+                if payment_obj.order_id != order.pk:
+                    return Response({"error": "Payment does not belong to this order"}, status=status.HTTP_400_BAD_REQUEST)
+
+                # Do not process an already completed payment again.
+                if payment_obj.payment_status in (Payment.Status.CAPTURED, Payment.Status.FAILED, Payment.Status.REFUNDED):
+                    logger.info("Payment %s already processed. Ignoring duplicate webhook.", payment_id)
+                    return Response({"message": "Payment already processed"}, status=status.HTTP_200_OK)
+
+                # Reuse an existing CREATED payment record.
+                payment = payment_obj
+
+            else:
+                # Create a payment record only when this payment ID does not exist.
+                payment_serializer = PaymentSerializer(data={"razorpay_payment_id": payment_id})
+                payment_serializer.is_valid(raise_exception=True)
                 payment = cast(Payment, payment_serializer.save(order=order, payment_status=Payment.Status.CREATED))
 
-            # 4. ACTION: If Razorpay says the order is fully paid
-            if event == 'order.paid':    
-                logger.info(f"Event matches success state. Updating order {order.uid} to PAID status.")
+        # 10. Process a successful payment event.
+        if event == "order.paid":
+            logger.info("Processing successful payment for order %s.", order.uid)
 
-                if order.order_status == 'expired':
-                    OrderCreationService.refund_expired_order_payment(razorpay_payment_id= payment_id)
-                    return Response({"message": "Got payment for expired order, refund is initiated"}, status=status.HTTP_202_ACCEPTED)
-                    
-                elif order.order_status == 'not_paid':
-                    logger.info(f"Payment capture confirmed. Updating tracking rows to PAID for Order: {order.uid}")
-                    OrderCreationService.process_order_payment(order=order, payment=payment, payment_status="captured")
-                    return Response({"message": "order payment is done successfully"}, status=status.HTTP_202_ACCEPTED)
-                else:
-                    logger.error(f"Unexpected order status: {order.order_status}")
-                    return Response(
-                        {"error": "Unexpected order state"},
-                        status=status.HTTP_400_BAD_REQUEST,
-                    )
-            
-            # 5. ACTION: If Razorpay says the payment completely failed
-            elif event == 'payment.failed':
-                logger.warning(f"Event matches failure state. Reverting cart items for order {order.uid}.")
-                
-                # Wrap the inventory reversal database tasks inside an isolated safe atomic block
-                with transaction.atomic():
-                    OrderCreationService.process_order_payment(order=order, payment=payment, payment_status="failed")
-                    
-                    # Fetch items tied to the order and map them back to standard cart records
-                    ordered_items = OrderedItem.objects.filter(order=order)
-                    products_data = OrderCreationService.get_products_from_ordereditem(ordered_items=ordered_items)
+            if order.order_status == "expired":
+                logger.warning("Payment received for expired order %s. Initiating refund.", order.uid)
+                OrderCreationService.refund_expired_order_payment(razorpay_payment_id=payment_id)
+                return Response({"message": "Got payment for expired order, refund is initiated"}, status=status.HTTP_202_ACCEPTED)
 
-                    cart_serializer = CartSerializer(data=products_data, many=True)
-                    cart_serializer.is_valid(raise_exception=True)
-                    cart_serializer.save()
-                    
-                    # Delete the dead ordered items from database logs
-                    ordered_items.delete()
-                    logger.info("Items restored back to active carts. Failed ordered items tracking rows dropped.")
-                    
-                return Response({"message": "payment failed."}, status=status.HTTP_400_BAD_REQUEST)
-                
-            # If Razorpay sent an event type your view isn't tracking yet
-            else:
-                logger.info(f"Webhook received unhandled event type: {event}. No database changes made.")
-                return Response({"message": "Webhook event acknowledged"}, status=status.HTTP_200_OK)
+            if order.order_status == "not_paid":
+                OrderCreationService.process_order_payment(order=order, payment=payment, payment_status="captured")
+                return Response({"message": "order payment is done successfully"}, status=status.HTTP_202_ACCEPTED)
 
-        # Catch missing target database rows or lookups that failed entirely
-        except (NotFound, Orders.DoesNotExist) as e:
-            logger.warning(f"Webhook processing halted because a target record was missing: {str(e)}")
-            logger.exception(e)
-            return Response({"error": "payment failed"}, status=status.HTTP_400_BAD_REQUEST)
-            
-        # Catch unexpected structural crashes
-        except Exception as e:
-            logger.critical("Critical background code exception encountered during webhook loop handling")
-            logger.exception(e)
-            return Response({"error": "payment failed. some server error occured"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+            logger.error("Unexpected order status for order %s: %s", order.uid, order.order_status)
+            return Response({"error": "Unexpected order state"}, status=status.HTTP_400_BAD_REQUEST)
+
+        # 11. Restore inventory and cart after a failed payment.
+        if event == "payment.failed":
+            logger.warning("Payment %s failed. Restoring order %s.", payment_id, order.uid)
+
+            OrderCreationService.restore_failed_order(order=order, payment=payment)
+
+            logger.info("Failed order %s restoration completed.", order.uid)
+            return Response({"message": "Payment failure processed"}, status=status.HTTP_200_OK)
+
+        return Response({"message": "Webhook event acknowledged"}, status=status.HTTP_200_OK)

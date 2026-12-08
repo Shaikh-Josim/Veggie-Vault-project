@@ -7,7 +7,7 @@ from typing import Any, cast
 from django.core.serializers.json import DjangoJSONEncoder
 from django.test import TestCase
 
-from app_orders.serializers import OrderedItemSerializer, OrderSerializer, RazorOrderIdSerializer, PaymentSerializer, RefundSerializer
+from app_orders.serializers import (OrderedItemSerializer, OrderSerializer, RazorOrderIdSerializer, RazorpayPaymentIdSerializer, PaymentSerializer, RefundSerializer,)
 from app_orders.models import OrderedItem, Product, Profile, Orders, Payment, Refund
 from app_locations.models import Location
 from app_users.models import User
@@ -52,28 +52,60 @@ class OrderSerializerTest(TestCase):
     # run this func test with command:
     # $env:PYTHONUNBUFFERED=1; python .\manage.py test app_orders.tests.test_serializers.OrderSerializerTest.test_order_serializer --debug-mode
     def test_order_serializer(self):
-        logger.info("\n-----------ORDER SERIALIZER TEST-----------")
+        logger.info("\n---------- ORDER SERIALIZER TEST ----------")
 
-        order_serializer = OrderSerializer(data = order1_data)
-        print("Serialization|  valid data: ",order_serializer.is_valid(), "\n serialized data:", order_serializer.validated_data)
-        print(order_serializer.errors)
-
+        # Step 1: Create the required database objects.
         self.user = User.objects.create(**user1_data)
         self.location = Location.objects.create(**location1_data)
-        self.profile = Profile.objects.create(user = self.user, **profile1_data)
+
+        self.profile = Profile.objects.create(
+            user=self.user,
+            **profile1_data
+        )
         self.profile.location.add(self.location)
-        self.product = Product.objects.create(**pop_update_dict_data(copy.deepcopy(product1_data))) 
-        self.order = Orders.objects.create(consumer = self.profile, **order1_data)
-        order_deserializer = OrderSerializer(self.order)
-        print("Deserialization| valid data: ", order_deserializer.data )
 
-        bad_order_data = pop_update_dict_data(copy.deepcopy(order1_data), overrides={'order_status': 'abc_mode'})
-        bad_order_serializer = OrderSerializer(data = bad_order_data)
+        self.order = Orders.objects.create(
+            consumer=self.profile,
+            **order1_data
+        )
 
-        self.assertTrue(order_serializer.is_valid())
-        self.assertFalse(order_serializer.errors)
+        # Step 2: Validate legitimate order input.
+        order_serializer = OrderSerializer(data=order1_data)
+
+        self.assertTrue(
+            order_serializer.is_valid(),
+            order_serializer.errors
+        )
+
+        # Step 3: Verify backend-controlled fields are read-only.
+        readonly_fields = [
+            "consumer",
+            "amount",
+            "razorpay_order_id",
+            "order_status",
+        ]
+
+        for field in readonly_fields:
+            self.assertNotIn(field, order_serializer.validated_data)
+
+        # Step 4: Verify invalid payment mode is rejected.
+        bad_order_data = pop_update_dict_data(
+            copy.deepcopy(order1_data),
+            overrides={"payment_mode": "abc_mode"}
+        )
+
+        bad_order_serializer = OrderSerializer(data=bad_order_data)
+
         self.assertFalse(bad_order_serializer.is_valid())
-        self.assertTrue(bad_order_serializer.errors)
+        self.assertIn("payment_mode", bad_order_serializer.errors)
+
+        # Step 5: Verify an existing order can be serialized.
+        order_deserializer = OrderSerializer(self.order)
+
+        self.assertIn("order_id", order_deserializer.data)
+        self.assertIn("order_status", order_deserializer.data)
+
+        logger.info("TEST PASSED SUCCESSFULLY!!!")
 
     # run this func test with command:
     # $env:PYTHONUNBUFFERED=1; python .\manage.py test app_orders.tests.test_serializers.OrderSerializerTest.test_razorpay_order_serializer --debug-mode
@@ -95,28 +127,144 @@ class OrderSerializerTest(TestCase):
     # run this func test with command:
     # $env:PYTHONUNBUFFERED=1; python .\manage.py test app_orders.tests.test_serializers.OrderSerializerTest.test_payment_serialzer --debug-mode
     def test_payment_serialzer(self):
-        logger.info("\n-----------PAYMENT SERIALIZER TEST-----------")
+        logger.info("\n---------- PAYMENT SERIALIZER TEST ----------")
 
+        # Step 1: Create the required database objects.
         self.user = User.objects.create(**user1_data)
-        self.profile = Profile.objects.create(user = self.user, **profile1_data)
-        self.order = Orders.objects.create(consumer = self.profile, **order1_data)
 
-        payment_serializer = PaymentSerializer(data = payment1_data)
-        print("Serialization|  valid data: ",payment_serializer.is_valid(), "\n serialized data:", payment_serializer.validated_data)
-        print(payment_serializer.errors)
+        self.profile = Profile.objects.create(
+            user=self.user,
+            **profile1_data
+        )
 
-        self.payment = Payment.objects.create(order = self.order, **payment1_data)
-        payment_deserializer = PaymentSerializer(self.payment)
-        print("Deserialization| valid data: ", payment_deserializer.data )
-        
+        self.order = Orders.objects.create(
+            consumer=self.profile,
+            **order1_data
+        )
 
-        bad_payment_data = pop_update_dict_data(copy.deepcopy(payment1_data), overrides={'payment_status': 'abc'})
-        bad_payment_serializer = RazorOrderIdSerializer(data = bad_payment_data)
+        # Step 2: Test valid payment input.
+        payment_data = pop_update_dict_data(
+            copy.deepcopy(payment1_data),
+            overrides={
+                "payment_status": "failed",
+                "order": str(self.order.uid),
+            }
+        )
 
-        self.assertTrue(payment_serializer.is_valid())
-        self.assertFalse(payment_serializer.errors)
+        payment_serializer = PaymentSerializer(data=payment_data)
+
+        self.assertTrue(
+            payment_serializer.is_valid(),
+            payment_serializer.errors
+        )
+
+        # Step 3: Verify backend-controlled fields are excluded.
+        readonly_fields = [
+            "payment_id",
+            "order",
+            "payment_status",
+        ]
+
+        for field in readonly_fields:
+            self.assertNotIn(field, payment_serializer.validated_data)
+
+        # Step 4: Verify invalid Razorpay payment IDs are rejected.
+        bad_payment_data = pop_update_dict_data(
+            copy.deepcopy(payment1_data),
+            overrides={"razorpay_payment_id": "invalid_payment_id"}
+        )
+
+        bad_payment_serializer = PaymentSerializer(data=bad_payment_data)
+
         self.assertFalse(bad_payment_serializer.is_valid())
-        self.assertTrue(bad_payment_serializer.errors)
+        self.assertIn(
+            "razorpay_payment_id",
+            bad_payment_serializer.errors
+        )
+
+        # Step 5: Verify an existing payment can be serialized.
+        self.payment = Payment.objects.create(
+            order=self.order,
+            **payment1_data
+        )
+
+        payment_deserializer = PaymentSerializer(self.payment)
+
+        self.assertEqual(
+            payment_deserializer.data["payment_status"],
+            self.payment.payment_status
+        )
+
+        logger.info("TEST PASSED SUCCESSFULLY!!!")
+
+    def test_razorpay_payment_id_serializer(self):
+        logger.info("\n---------- RAZORPAY PAYMENT ID SERIALIZER TEST ----------")
+
+        # Step 1: Create an existing payment for duplicate ID testing.
+        self.user = User.objects.create(**user1_data)
+
+        self.profile = Profile.objects.create(
+            user=self.user,
+            **profile1_data
+        )
+
+        self.order = Orders.objects.create(
+            consumer=self.profile,
+            **order1_data
+        )
+
+        self.payment = Payment.objects.create(
+            order=self.order,
+            **payment1_data
+        )
+
+        # Step 2: Verify a valid Razorpay payment ID.
+        valid_serializer = RazorpayPaymentIdSerializer(
+            data={"razorpay_payment_id": "pay_test123"}
+        )
+
+        self.assertTrue(
+            valid_serializer.is_valid(),
+            valid_serializer.errors
+        )
+
+        # Step 3: Verify an invalid payment ID format is rejected.
+        invalid_serializer = RazorpayPaymentIdSerializer(
+            data={"razorpay_payment_id": "invalid_payment_id"}
+        )
+
+        self.assertFalse(invalid_serializer.is_valid())
+        self.assertIn(
+            "razorpay_payment_id",
+            invalid_serializer.errors
+        )
+
+        # Step 4: Verify an empty payment ID is rejected.
+        empty_serializer = RazorpayPaymentIdSerializer(
+            data={"razorpay_payment_id": ""}
+        )
+
+        self.assertFalse(empty_serializer.is_valid())
+        self.assertIn(
+            "razorpay_payment_id",
+            empty_serializer.errors
+        )
+
+        # Step 5: Verify an existing payment ID is accepted.
+        # Duplicate handling happens in the webhook view, not this serializer.
+        duplicate_serializer = RazorpayPaymentIdSerializer(
+            data={
+                "razorpay_payment_id": self.payment.razorpay_payment_id
+            }
+        )
+
+        self.assertTrue(
+            duplicate_serializer.is_valid(),
+            duplicate_serializer.errors
+        )
+
+        logger.info("TEST PASSED SUCCESSFULLY!!!")
+
 
     # run this func test with command:
     # $env:PYTHONUNBUFFERED=1; python .\manage.py test app_orders.tests.test_serializers.OrderSerializerTest.test_refund_serialzer --debug-mode

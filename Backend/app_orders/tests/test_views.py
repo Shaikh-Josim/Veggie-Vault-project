@@ -1,4 +1,6 @@
-import json, logging
+import copy
+import json
+import logging
 import uuid
 from typing import cast
 from unittest.mock import patch
@@ -9,11 +11,12 @@ from django.urls import reverse
 from rest_framework.response import Response
 from rest_framework import status
 from rest_framework.test import APIClient
+from razorpay.errors import SignatureVerificationError
 
 from app_users.models import User, Profile
 from app_products.models import Product, Cart
 from app_locations.models import Location
-from app_orders.models import OrderedItem, Orders
+from app_orders.models import OrderedItem, Orders, Payment
 from base.tests.test_data import user1_data, location1_data, profile1_data, product1_data, cart1_data, order1_data, order4_data, ordereditem1_data, get_payment_signature, get_webhook_signature
 from base.helpers import pop_update_dict_data
 
@@ -172,7 +175,15 @@ class OrderViewTest(TestCase):
 
         
         self.assertEqual(response1.status_code, status.HTTP_201_CREATED)
-        self.assertEqual(response1.data['message'], 'order created successfully') #type: ignore
+        self.assertEqual(response1.data["message"],"order created successfully")
+
+        # Offline orders should not return Razorpay credentials.
+        self.assertNotIn("order_id", response1.data)
+        self.assertNotIn("merchant_key", response1.data)
+        self.assertNotIn("data", response1.data)
+
+        # The cart should be empty after successful offline checkout.
+        self.assertFalse(Cart.objects.filter(profile=profile).exists())
         print('TEST PASSED SUCCESSFULLY!!')
 
 
@@ -242,3 +253,221 @@ class OrderViewTest(TestCase):
         self.assertEqual(response1.data['message'], 'order payment is done successfully') #type: ignore
         print('TEST PASSED SUCCESSFULLY!!')
 
+
+    # run this func test with
+    # $env:PYTHONUNBUFFERED=1; python .\manage.py test app_orders.tests.test_views.OrderViewTest.test_webhook_failed_payment_without_order_entity_restores_inventory_and_cart --debug-mode
+    def test_webhook_failed_payment_without_order_entity_restores_inventory_and_cart(self):
+        logger.info("\n---------- FAILED PAYMENT WEBHOOK TEST ----------")
+
+        # 1. Create customer and product
+        location = Location.objects.create(**location1_data)
+        profile = Profile.objects.create(user=self.user, **profile1_data)
+        profile.location.add(location)
+
+        product = Product.objects.create(
+            **pop_update_dict_data(
+                copy.deepcopy(product1_data),
+                overrides={"stock": 75}
+            )
+        )
+
+        # Customer already has 25 units in cart.
+        Cart.objects.create(
+            profile=profile,
+            product=product,
+            **cart1_data
+        )
+
+        # 2. Create an unpaid order containing 25 units.
+        order = Orders.objects.create(
+            consumer=profile,
+            **order4_data
+        )
+
+        OrderedItem.objects.create(
+            order=order,
+            ordered_item=product,
+            **pop_update_dict_data(
+                copy.deepcopy(ordereditem1_data),
+                overrides={
+                    "item_status": "pending",
+                    "quantity": 25
+                }
+            )
+        )
+
+        # 3. Prepare a failed-payment webhook.
+        webhook_data = copy.deepcopy(self.webhook_response_data)
+        webhook_data["event"] = "payment.failed"
+
+        payment_entity = webhook_data["payload"]["payment"]["entity"]
+        payment_entity["order_id"] = order.razorpay_order_id
+        payment_entity["status"] = "failed"
+
+        # Simulate Razorpay sending payment.failed without an order entity.
+        webhook_data["payload"].pop("order", None)
+
+        # 4. Send webhook to our API.
+        url = reverse("razorpay-webhook")
+
+        with patch("app_orders.views.razorpay_client") as mock_client:
+            mock_client.payment.fetch.return_value = self.dummy_payment_fetch_data
+
+            response = cast(Response, self.client.post(
+                url,
+                data=webhook_data,
+                format="json",
+                HTTP_X_RAZORPAY_SIGNATURE=get_webhook_signature(
+                    webhook_data=webhook_data
+                ),
+            ))
+
+        # 5. Refresh database objects to get updated values.
+        product.refresh_from_db()
+        order.refresh_from_db()
+
+        # 6. Verify stock restoration.
+        self.assertEqual(product.stock, 100)
+
+        # 7. Verify cart restoration (25 existing + 25 restored).
+        cart_item = Cart.objects.get(profile=profile, product=product)
+        self.assertEqual(cart_item.quantity, 50)
+
+        # 8. Verify payment status.
+        payment = Payment.objects.get(
+            razorpay_payment_id=payment_entity["id"]
+        )
+        self.assertEqual(payment.payment_status, Payment.Status.FAILED)
+
+        # 9. Verify restored order items are removed.
+        self.assertFalse(
+            OrderedItem.objects.filter(order=order).exists()
+        )
+
+        # 10. Verify webhook acknowledgement.
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+        print("FAILED PAYMENT WEBHOOK TEST PASSED!")
+
+    # run this func test with
+    # $env:PYTHONUNBUFFERED=1; python .\manage.py test app_orders.tests.test_views.OrderViewTest.test_webhook_rejects_missing_signature --debug-mode
+    def test_webhook_rejects_missing_signature(self):
+        logger.info("\n---------- MISSING WEBHOOK SIGNATURE TEST ----------")
+
+        # 1. Prepare webhook data.
+        webhook_data = copy.deepcopy(self.webhook_response_data)
+
+        # 2. Send webhook without a signature.
+        url = reverse("razorpay-webhook")
+
+        with patch("app_orders.views.razorpay_client") as mock_client:
+            response = cast(Response, self.client.post(
+                url,
+                data=webhook_data,
+                format="json",
+            ))
+
+        # 3. Verify webhook rejection.
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # 4. Verify signature validation was not called.
+        mock_client.utility.verify_webhook_signature.assert_not_called()
+
+        print("MISSING WEBHOOK SIGNATURE TEST PASSED!")
+
+    # run this func test with
+    # $env:PYTHONUNBUFFERED=1; python .\manage.py test app_orders.tests.test_views.OrderViewTest.test_webhook_rejects_invalid_signature --debug-mode
+    def test_webhook_rejects_invalid_signature(self):
+        logger.info("\n---------- INVALID WEBHOOK SIGNATURE TEST ----------")
+
+        # 1. Prepare webhook data.
+        webhook_data = copy.deepcopy(self.webhook_response_data)
+
+        # 2. Send webhook with an invalid signature.
+        url = reverse("razorpay-webhook")
+
+        with patch("app_orders.views.razorpay_client") as mock_client:
+            mock_client.utility.verify_webhook_signature.side_effect = SignatureVerificationError("Invalid webhook signature")
+
+            response = cast(Response, self.client.post(
+                url,
+                data=webhook_data,
+                format="json",
+                HTTP_X_RAZORPAY_SIGNATURE="invalid-signature",
+            ))
+
+        # 3. Verify webhook rejection.
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # 4. Verify signature validation was called.
+        mock_client.utility.verify_webhook_signature.assert_called_once()
+
+        print("INVALID WEBHOOK SIGNATURE TEST PASSED!")
+
+    # run this func test with
+    # $env:PYTHONUNBUFFERED=1; python .\manage.py test app_orders.tests.test_views.OrderViewTest.test_duplicate_failed_payment_webhook_does_not_restore_twice --debug-mode
+    def test_duplicate_failed_payment_webhook_does_not_restore_twice(self):
+        logger.info("\n---------- DUPLICATE FAILED WEBHOOK TEST ----------")
+
+        # 1. Create customer, product and existing cart.
+        location = Location.objects.create(**location1_data)
+        profile = Profile.objects.create(user=self.user, **profile1_data)
+        profile.location.add(location)
+
+        product = Product.objects.create(**pop_update_dict_data(copy.deepcopy(product1_data), overrides={"stock": 75}))
+
+        Cart.objects.create(profile=profile, product=product, **cart1_data)
+
+        # 2. Create an unpaid order with 25 pending units.
+        order = Orders.objects.create(consumer=profile, **order4_data)
+
+        OrderedItem.objects.create(
+            order=order,
+            ordered_item=product,
+            **pop_update_dict_data(
+                copy.deepcopy(ordereditem1_data),
+                overrides={
+                    "item_status": "pending",
+                    "quantity": 25
+                }
+            )
+        )
+
+        # 3. Prepare one failed-payment webhook.
+        webhook_data = copy.deepcopy(self.webhook_response_data)
+        webhook_data["event"] = "payment.failed"
+
+        payment_entity = webhook_data["payload"]["payment"]["entity"]
+        payment_entity["order_id"] = order.razorpay_order_id
+        payment_entity["status"] = "failed"
+
+        url = reverse("razorpay-webhook")
+        signature = get_webhook_signature(webhook_data=webhook_data)
+
+        # 4. Deliver the same webhook twice.
+        with patch("app_orders.views.razorpay_client") as mock_client:
+            mock_client.payment.fetch.return_value = self.dummy_payment_fetch_data
+
+            response1 = cast(Response, self.client.post(url, data=webhook_data, format="json", HTTP_X_RAZORPAY_SIGNATURE=signature,))
+
+            response2 = cast(Response, self.client.post(url, data=webhook_data, format="json", HTTP_X_RAZORPAY_SIGNATURE=signature))
+
+        # 5. Read the latest database values.
+        product.refresh_from_db()
+
+        cart_item = Cart.objects.get(profile=profile, product=product)
+
+        # 6. First delivery should restore stock and cart.
+        self.assertEqual(response1.status_code, status.HTTP_200_OK)
+        self.assertEqual(product.stock, 100)
+        self.assertEqual(cart_item.quantity, 50)
+
+        # 7. Second delivery must not restore anything again.
+        self.assertIn(response2.status_code, (status.HTTP_200_OK, status.HTTP_202_ACCEPTED))
+        self.assertEqual(product.stock, 100)
+        self.assertEqual(cart_item.quantity, 50)
+
+        # 8. Confirm only one payment record exists.
+        self.assertEqual(Payment.objects.filter(razorpay_payment_id=payment_entity["id"]).count(), 1)
+
+        print("DUPLICATE FAILED WEBHOOK TEST PASSED!")

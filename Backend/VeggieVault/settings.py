@@ -27,9 +27,6 @@ LOG_CONFG_DIR = os.path.join(BASE_DIR, 'logging_confgs', 'logging_config.json')
 os.makedirs(LOG_DIR, exist_ok=True)
 
 
-import sys
-
-
     
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/5.2/howto/deployment/checklist/
@@ -85,6 +82,7 @@ MIDDLEWARE = [
 
     #local
     "base.middleware.RequestIDMiddleware",
+
     #3rd party
     "corsheaders.middleware.CorsMiddleware",
 
@@ -168,7 +166,7 @@ DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
 MEDIA_ROOT =  os.path.join(BASE_DIR, 'media')
 MEDIA_URL = '/media/'
-AUTH_USER_MODEL = "app_users.User"   # example if your custom model is User in app 'api'
+AUTH_USER_MODEL = "app_users.User"   # example if your custom model is User in app 'app_users'
 
 
 # Cache Settings

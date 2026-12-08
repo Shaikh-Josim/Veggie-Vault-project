@@ -1,11 +1,13 @@
 import logging
+from unittest.mock import patch
 
 from django.core import mail
 from django.utils import timezone
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 from freezegun import freeze_time
 
+from base.tasks import send_email_task
 from app_users.models import User, Profile, Location, EmailVerificationCode
 from app_users.services import save_user_verification_code, handle_verification, match_user_verification_code, change_user_password, authenticate_user, check_email, add_profile_location, delete_profile_locations, update_profile_location
 from base.tests.test_data import user1_data, profile1_data, location1_data, location2_data, email_vc_data
@@ -40,6 +42,7 @@ class UserServicesTest(TestCase):
 
     # run this func test with
     # $env:PYTHONUNBUFFERED=1; python .\manage.py test app_users.tests.test_services.UserServicesTest.test_handle_verification --debug-mode
+    @override_settings(EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend")
     def test_handle_verification(self):
         logger.info("\n----------HANDLE VERIFICATION SERVICE TEST----------")
         
@@ -47,9 +50,16 @@ class UserServicesTest(TestCase):
         EmailVerificationCode.objects.create(user = u, **email_vc_data)
 
         print('\n------test handle verification without verification code------')
-        msg1, user_obj1 = handle_verification(u.email, '')
+        with patch("app_users.services.send_email_task.delay") as mock_delay:
+            mock_delay.side_effect = lambda **kwargs: send_email_task.run(**kwargs)
+            msg1, user_obj1 = handle_verification(u.email, '')
+
         print(msg1, user_obj1)
-        print(f"got mail: {len(mail.outbox)}\nEmail contents\n subject: {mail.outbox[0].subject}\n body: {mail.outbox[0].body}")
+        print(f"got mail: {len(mail.outbox)}")
+
+        self.assertEqual(len(mail.outbox), 1)
+
+        print(f"Email contents\n subject: {mail.outbox[0].subject}\n body: {mail.outbox[0].body}")
 
         print('\n------test handle verification with verification code------')
         msg2, user_obj2 = handle_verification(u.email, 'abc123')

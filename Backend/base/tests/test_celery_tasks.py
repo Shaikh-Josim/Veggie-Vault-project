@@ -1,4 +1,4 @@
-import logging
+﻿import logging
 from typing import cast, Any
 from unittest.mock import patch
 
@@ -19,22 +19,45 @@ class TasksTest(TestCase):
 
     # run this func test with
     # $env:PYTHONUNBUFFERED=1; python .\manage.py test base.tests.test_celery_tasks.TasksTest.test_send_email_task --debug-mode
+
     def test_send_email_task(self):
         logger.info("\n----------SEND EMAIL CELERY TASK TEST----------")
 
+        # 1. Test successful email sending
         with patch("base.tasks.core_services.send_email") as mock_send_email:
-            result = cast(Any, send_email_task.delay)( topic="new_password", email="jhon@domain.com", v_code=self.vc)
+            result = send_email_task.apply(kwargs={
+                    "topic": "new_password",
+                    "email": "jhon@domain.com",
+                    "v_code": self.vc }, throw=True)
 
-        with patch("base.tasks.core_services.send_email", side_effect=Exception("Email service failed")):
+            mock_send_email.assert_called_once_with(
+                topic="new_password",
+                email="jhon@domain.com",
+                v_code=self.vc
+            )
 
-            with self.assertRaises(Retry): 
-                cast(Any, send_email_task.delay)(topic="new_password", email='jhon@domain.com', v_code=self.vc)
+        # 2. Test retry when email sending fails
+        with patch(
+            "base.tasks.core_services.send_email",
+            side_effect=Exception("Email service failed")
+        ):
+            with self.assertRaises(Retry):
+                send_email_task.apply(
+                    kwargs={
+                        "topic": "new_password",
+                        "email": "jhon@domain.com",
+                        "v_code": self.vc
+                    },
+                    throw=True
+                )
 
-        mock_send_email.assert_called_once_with( topic="new_password", email= 'jhon@domain.com', v_code=self.vc)
-        self.assertEqual(result.get(), "Email sent successfully to jhon@domain.com")
+        # 3. Verify successful task result
+        self.assertEqual(
+            result.get(),
+            "Email sent successfully to jhon@domain.com"
+        )
 
         logger.info("TEST PASSED SUCCESSFULLY!!!")
-
 
     # run this func test with
     # $env:PYTHONUNBUFFERED=1; python .\manage.py test base.tests.test_celery_tasks.TasksTest.test_index_log_file_task --debug-mode
@@ -54,9 +77,9 @@ class TasksTest(TestCase):
         indexing_attributes = ["request_id", "user_id"]
 
         with patch("base.tasks.LogReader.create_index_in_db") as mock_create_index:
-            result = cast(Any, create_index_task.delay)( log_file_id, indexing_attributes)
+            result = create_index_task.apply(args=(log_file_id, indexing_attributes))
 
-        mock_create_index.assert_called_once_with( log_file_id, indexing_attributes)
+        mock_create_index.assert_called_once_with(log_file_id, indexing_attributes)
         self.assertEqual(result.get(), f"Index created on {indexing_attributes}")
 
         logger.info("TEST PASSED SUCCESSFULLY!!!")

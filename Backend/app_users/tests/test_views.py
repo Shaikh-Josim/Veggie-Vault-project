@@ -2,14 +2,16 @@ import logging
 import copy
 import re
 from typing import cast
+from unittest.mock import patch
 
 from django.core import mail
 from django.urls import reverse
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from rest_framework.response import Response
 import rest_framework.status as status
 from rest_framework.test import APIClient
 
+from base.tasks import send_email_task
 from app_users.models import User, Profile, Location
 from base.tests.test_data import user1_data, user2_data, profile1_data, location1_data, location2_data, location3_data
 from base.helpers  import pop_update_dict_data
@@ -116,19 +118,34 @@ class UserViewsTest(TestCase):
 
     # run this func test with
     # $env:PYTHONUNBUFFERED=1; python .\manage.py test app_users.tests.test_views.UserViewsTest.test_forget_password --debug-mode
+    @override_settings(EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend")
     def test_forget_password(self):
         logger.info("\n----------FORGET PASSWORD VIEW TEST----------")
         url = reverse('forget-password')
 
         forget_password_data = pop_update_dict_data( copy.deepcopy(user1_data) , overrides={'password': 'abc67890'} )
         
-        response = cast(Response, self.client.post(url, data=forget_password_data, HTTP_AUTHORIZATION="Bearer " + self.access_token))
-        data  = response.data or {}
+        with patch("app_users.services.send_email_task.delay") as mock_delay:
+            mock_delay.side_effect = lambda **kwargs: send_email_task.run(**kwargs)
+
+            response = cast(Response, self.client.post(url, data=forget_password_data, HTTP_AUTHORIZATION="Bearer " + self.access_token))
+
+        data = response.data or {}
         print(f"response: {response}, data: {response.data}")
-        print(f"got mail: {len(mail.outbox)}\nEmail contents\n subject: {mail.outbox[0].subject}\n body: {mail.outbox[0].body}")
-        email = str( mail.outbox[0].body)
-        
+
+        self.assertEqual(len(mail.outbox), 1)
+
+        print(
+            f"got mail: {len(mail.outbox)}\n"
+            f"Email contents\n"
+            f"subject: {mail.outbox[0].subject}\n"
+            f"body: {mail.outbox[0].body}"
+        )
+
+        email = str(mail.outbox[0].body)
         matches = re.findall(r"\bverification code is\s+(\w+)", email, re.IGNORECASE)
+
+        self.assertTrue(matches, "Verification code was not found in the email")
         forget_password_data["v_code"] = matches[0]
         response = cast(Response, self.client.post(url, data=forget_password_data, HTTP_AUTHORIZATION="Bearer " + self.access_token))
         data  = response.data or {}
